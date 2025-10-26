@@ -1,1 +1,94 @@
+clearvars; close all; clc;
+global par
+
+% ----------------- Make runs deterministic -----------------
+rng(1,'twister');
+
+% ----------------- Initialize global parameters -----------------
+par.Px_t = 1e-9;
+par.Py_t = 1e-9;
+par.Pz_t = 1e-9;
+par.P_b  = 0;
+par.aTc  = 0;
+par.IPTG = 0;
+
+% explicit scaling (use same as stochastic)
+par.scale_TetR_sim = 1e8;
+par.scale_TetR_exp = 1/1000;
+
+% ----------------- Parameter bounds and deterministic initial guess -----------------
+param_names = {'alpha_x','alpha_y','alpha_z','delta_x','delta_y','delta_z','alpha_TetR','delta_TetR','alpha_GFP','delta_GFP','omega','gamma','delta_xz','delta_xy','n','K_IPTG','beta'};
+lb = [0.01,0.01,0.01,1e-4,1e-4,1e-4,5e-4,5e-5,5e-4,5e-5,100,100,1e-4,1e-4,0.1,1e-6,100];
+ub = [10,10,10,0.1,0.1,0.1,0.5,0.05,0.5,0.05,1e6,1e6,0.1,0.1,4,1e-3,1e6];
+
+lb_log = log10(lb);  ub_log = log10(ub);
+num_params = numel(lb);
+p0_log = lb_log + rand(1,num_params).*(ub_log - lb_log);
+p0 = 10.^p0_log;
+
+% p0 = lb + rand(1,length(lb)).*(ub - lb);  % deterministic because rng fixed
+
+% ----------------- Deterministic optimization: fmincon -----------------
+opts_fmin = optimoptions('fmincon','Display','iter','Algorithm','sqp','MaxFunctionEvaluations',60000);
+[p_opt_fmin, fval_fmin, exitflag_fmin, output_fmin] = fmincon(@obj, p0, [], [], [], [], lb, ub, [], opts_fmin);
+disp('--- FMINCON Finished ---');
+disp(['Final SSE Objective (FMINCON): ' num2str(fval_fmin)]);
+save('p_opt_fmin.mat','p_opt_fmin','fval_fmin');
+
+% ----------------- Stochastic optimization: Particle Swarm (deterministic seed) -----------------
+opts_pso = optimoptions('particleswarm','SwarmSize',100,'MaxIterations',1000,'Display','iter','UseParallel',false);
+num_params = length(lb);
+[p_opt_pso, fval_pso] = particleswarm(@obj, num_params, lb, ub, opts_pso);
+disp('--- PSO Finished ---');
+disp(['Final SSE Objective (PSO): ' num2str(fval_pso)]);
+save('p_opt_pso.mat','p_opt_pso','fval_pso');
+
+% ----------------- Compare parameters -----------------
+T_compare = table(p_opt_fmin(:), p_opt_pso(:), lb(:), ub(:), 'VariableNames', {'FMINCON','PSO','LowerBound','UpperBound'}, 'RowNames', param_names');
+disp('--- Parameter Comparison Table ---');
+disp(T_compare);
+
+% ----------------- Re-simulate both models and plot -----------------
+S = load('Exp_Data_V4.mat');
+Time = S.Time(:)';
+tspan = Time;
+optionsODE = odeset('RelTol',1e-10,'AbsTol',1e-10);
+ratio = [200, 20];
+IPTG_values = [1e-3, 0.1e-3];
+
+simouts_fmin = zeros(length(tspan),4);
+simouts_pso  = zeros(length(tspan),4);
+idx = 1;
+for j = 1:2
+    par.aTc = (ratio(j)/0.46822)*1e-9;
+    for i = 1:2
+        par.IPTG = IPTG_values(i);
+        par.P_b = (i==1)*0 + (i==2)*1e-9;
+        x0 = zeros(9,1); x0(5) = par.aTc;
+        [~, x_fmin] = ode23s(@(t,x) Protein_Updated_Model(t,x,p_opt_fmin), tspan, x0, optionsODE);
+        [~, x_pso ] = ode23s(@(t,x) Protein_Updated_Model(t,x,p_opt_pso), tspan, x0, optionsODE);
+        simouts_fmin(:,idx) = x_fmin(:,4) * par.scale_TetR_sim;
+        simouts_pso(:,idx)  = x_pso(:,4)  * par.scale_TetR_sim;
+        idx = idx + 1;
+    end
+end
+
+experiments = {S.TetR_1_200 * par.scale_TetR_exp, S.TetR_1_20 * par.scale_TetR_exp, S.TetR_2_200 * par.scale_TetR_exp, S.TetR_2_20 * par.scale_TetR_exp};
+titles = {'TetR\_1\_200','TetR\_1\_20','TetR\_2\_200','TetR\_2\_20'};
+figure('Name','Fitted Model Comparison','NumberTitle','off');
+for k = 1:4
+    subplot(2,2,k);
+    plot(Time, experiments{k}, 'o','MarkerSize',4); hold on;
+    plot(Time, simouts_fmin(:,k), '-','LineWidth',1.2);
+    plot(Time, simouts_pso(:,k), '--','LineWidth',1.2);
+    xlabel('Time'); ylabel('TetR (scaled)');
+    title(titles{k});
+    legend('Exp (scaled)','FMINCON','PSO','Location','best');
+    grid on;
+end
+
+% ----------------- Display final SSEs -----------------
+disp('--- Final SSEs ---');
+disp(['FMINCON SSE: ', num2str(fval_fmin)]);
+disp(['PSO SSE: ', num2str(fval_pso)]);
 
